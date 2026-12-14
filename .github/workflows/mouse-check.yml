@@ -594,6 +594,7 @@ jobs:
             -framework Foundation \
             -framework GameController \
             -framework QuartzCore \
+            -framework CoreGraphics \
             main.m \
             -o "$APP/MouseCheck"
 
