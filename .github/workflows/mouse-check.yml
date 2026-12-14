@@ -1,0 +1,303 @@
+name: Build Mouse Check for iPhone
+
+on:
+  push:
+    paths:
+      - '.github/workflows/mouse-check.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Create Mouse Check
+        shell: bash
+        run: |
+          set -e
+          APP=Payload/MouseCheck.app
+          mkdir -p "$APP"
+
+          cat > main.m <<'EOF'
+          #import <UIKit/UIKit.h>
+          #import <GameController/GameController.h>
+
+          @interface MouseVC : UIViewController {
+              UILabel *status;
+              UILabel *cursor;
+              GCMouse *mouse;
+              int left,right,moves,wheel,touches;
+              BOOL leftHeld,rightHeld,lock;
+          }
+          @end
+
+          @implementation MouseVC
+
+          - (BOOL)prefersPointerLocked {
+              return lock;
+          }
+
+          - (void)viewDidLoad {
+              [super viewDidLoad];
+
+              self.view.backgroundColor =
+                  [UIColor colorWithRed:0.05 green:0.06
+                  blue:0.10 alpha:1];
+
+              status = [UILabel new];
+              status.textColor = UIColor.whiteColor;
+              status.numberOfLines = 0;
+              status.font =
+                  [UIFont monospacedSystemFontOfSize:16
+                  weight:UIFontWeightMedium];
+              [self.view addSubview:status];
+
+              cursor = [[UILabel alloc]
+                  initWithFrame:CGRectMake(180,400,40,40)];
+              cursor.text = @"↖";
+              cursor.font = [UIFont boldSystemFontOfSize:34];
+              cursor.textColor = UIColor.systemMintColor;
+              [self.view addSubview:cursor];
+
+              UIButton *button =
+                  [UIButton buttonWithType:UIButtonTypeSystem];
+              button.tag = 101;
+              [button setTitle:@"LOCK / UNLOCK"
+                  forState:UIControlStateNormal];
+              [button addTarget:self
+                  action:@selector(toggleLock)
+                  forControlEvents:UIControlEventTouchUpInside];
+              [self.view addSubview:button];
+
+              UIButton *reset =
+                  [UIButton buttonWithType:UIButtonTypeSystem];
+              reset.tag = 102;
+              [reset setTitle:@"RESET"
+                  forState:UIControlStateNormal];
+              [reset addTarget:self
+                  action:@selector(resetValues)
+                  forControlEvents:UIControlEventTouchUpInside];
+              [self.view addSubview:reset];
+
+              [NSTimer scheduledTimerWithTimeInterval:0.1
+                  target:self selector:@selector(update:)
+                  userInfo:nil repeats:YES];
+          }
+
+          - (void)viewDidLayoutSubviews {
+              [super viewDidLayoutSubviews];
+              CGFloat w = self.view.bounds.size.width;
+              CGFloat h = self.view.bounds.size.height;
+
+              status.frame = CGRectMake(20,65,w-40,h-180);
+
+              [self.view viewWithTag:101].frame =
+                  CGRectMake(10,h-95,w/2-10,50);
+
+              [self.view viewWithTag:102].frame =
+                  CGRectMake(w/2,h-95,w/2-10,50);
+          }
+
+          - (void)toggleLock {
+              lock = !lock;
+              [self setNeedsUpdateOfPrefersPointerLocked];
+          }
+
+          - (void)resetValues {
+              left = right = moves = wheel = touches = 0;
+          }
+
+          - (void)touchesBegan:(NSSet<UITouch *> *)set
+                  withEvent:(UIEvent *)event {
+              touches += (int)set.count;
+          }
+
+          - (void)update:(NSTimer *)timer {
+              GCMouse *current = GCMouse.mice.firstObject;
+
+              if (current != mouse) {
+                  mouse.mouseInput.mouseMovedHandler = nil;
+                  mouse.mouseInput.leftButton.pressedChangedHandler = nil;
+                  mouse.mouseInput.rightButton.pressedChangedHandler = nil;
+                  mouse.mouseInput.scroll.valueChangedHandler = nil;
+
+                  mouse = current;
+                  leftHeld = rightHeld = NO;
+
+                  if (mouse) {
+                      mouse.handlerQueue =
+                          dispatch_get_main_queue();
+
+                      GCMouseInput *input = mouse.mouseInput;
+                      __weak MouseVC *weakSelf = self;
+
+                      input.mouseMovedHandler =
+                      ^(GCMouseInput *m,float dx,float dy) {
+                          MouseVC *s = weakSelf;
+                          if (!s) return;
+
+                          s->moves++;
+                          CGPoint p = s->cursor.center;
+                          CGSize size = s.view.bounds.size;
+
+                          p.x = MAX(10,MIN(size.width-10,p.x+dx));
+                          p.y = MAX(10,MIN(size.height-10,p.y-dy));
+
+                          s->cursor.center = p;
+                      };
+
+                      input.leftButton.pressedChangedHandler =
+                      ^(GCControllerButtonInput *b,float v,BOOL down) {
+                          MouseVC *s = weakSelf;
+                          if (!s) return;
+                          if (down && !s->leftHeld) s->left++;
+                          s->leftHeld = down;
+                      };
+
+                      input.rightButton.pressedChangedHandler =
+                      ^(GCControllerButtonInput *b,float v,BOOL down) {
+                          MouseVC *s = weakSelf;
+                          if (!s) return;
+                          if (down && !s->rightHeld) s->right++;
+                          s->rightHeld = down;
+                      };
+
+                      input.scroll.valueChangedHandler =
+                      ^(GCControllerDirectionPad *pad,float x,float y) {
+                          MouseVC *s = weakSelf;
+                          if (s && (x || y)) s->wheel++;
+                      };
+                  }
+              }
+
+              BOOL locked =
+                  self.view.window.windowScene.pointerLockState.locked;
+
+              status.text = [NSString stringWithFormat:
+                  @"MOUSE CHECK\n"
+                  @"iPhone / iOS %@\n\n"
+                  @"GCMouse : %@\n\n"
+                  @"Movement : %d\n"
+                  @"Left     : %d %@\n"
+                  @"Right    : %d %@\n"
+                  @"Scroll   : %d\n"
+                  @"Touch    : %d\n\n"
+                  @"Lock     : %@\n\n"
+                  @"USB Mouse Test",
+                  UIDevice.currentDevice.systemVersion,
+                  mouse.mouseInput ? @"CONNECTED" : @"NOT FOUND",
+                  moves,
+                  left,leftHeld ? @"HOLD" : @"",
+                  right,rightHeld ? @"HOLD" : @"",
+                  wheel,touches,
+                  locked ? @"ON" : @"OFF"];
+          }
+          @end
+
+          @interface Scene : UIResponder <UIWindowSceneDelegate>
+          @property(nonatomic,strong) UIWindow *window;
+          @end
+
+          @implementation Scene
+          - (void)scene:(UIScene *)scene
+              willConnectToSession:(UISceneSession *)session
+              options:(UISceneConnectionOptions *)options {
+              self.window = [[UIWindow alloc]
+                  initWithWindowScene:(UIWindowScene *)scene];
+              self.window.rootViewController = [MouseVC new];
+              [self.window makeKeyAndVisible];
+          }
+          @end
+
+          @interface App : UIResponder <UIApplicationDelegate>
+          @end
+
+          @implementation App
+          - (UISceneConfiguration *)application:(UIApplication *)app
+              configurationForConnectingSceneSession:
+                  (UISceneSession *)session
+              options:(UISceneConnectionOptions *)options {
+              UISceneConfiguration *cfg =
+                  [[UISceneConfiguration alloc]
+                  initWithName:@"Mouse"
+                  sessionRole:session.role];
+              cfg.delegateClass = Scene.class;
+              return cfg;
+          }
+          @end
+
+          int main(int argc,char **argv) {
+              @autoreleasepool {
+                  return UIApplicationMain(argc,argv,nil,
+                      NSStringFromClass(App.class));
+              }
+          }
+          EOF
+
+          python3 - <<'PY'
+          import plistlib
+
+          info = {
+              "CFBundleName": "MouseCheck",
+              "CFBundleDisplayName": "Mouse Check",
+              "CFBundleExecutable": "MouseCheck",
+              "CFBundleIdentifier": "vn.mouse.checkios",
+              "CFBundlePackageType": "APPL",
+              "CFBundleVersion": "1",
+              "CFBundleShortVersionString": "1.0",
+              "CFBundleInfoDictionaryVersion": "6.0",
+              "CFBundleSupportedPlatforms": ["iPhoneOS"],
+              "UIDeviceFamily": [1],
+              "MinimumOSVersion": "15.0",
+              "LSRequiresIPhoneOS": True,
+              "UIApplicationSupportsIndirectInputEvents": True,
+              "UILaunchScreen": {},
+              "UISupportedInterfaceOrientations": [
+                  "UIInterfaceOrientationPortrait"
+              ],
+              "UIApplicationSceneManifest": {
+                  "UIApplicationSupportsMultipleScenes": False,
+                  "UISceneConfigurations": {
+                      "UIWindowSceneSessionRoleApplication": [
+                          {
+                              "UISceneConfigurationName": "Mouse",
+                              "UISceneDelegateClassName": "Scene"
+                          }
+                      ]
+                  }
+              }
+          }
+
+          with open("Payload/MouseCheck.app/Info.plist","wb") as f:
+              plistlib.dump(info,f)
+          PY
+
+          echo "Compiling Mouse Check..."
+
+          xcrun --sdk iphoneos clang \
+            -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -target arm64-apple-ios15.0 \
+            -fobjc-arc \
+            -fblocks \
+            -O2 \
+            -framework UIKit \
+            -framework Foundation \
+            -framework GameController \
+            -framework QuartzCore \
+            main.m \
+            -o "$APP/MouseCheck"
+
+          codesign --force -s - "$APP"
+          codesign --verify "$APP"
+
+          zip -qr MouseCheck.ipa Payload
+          unzip -t MouseCheck.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: MouseCheck-iPhone
+          path: MouseCheck.ipa
+          if-no-files-found: error
