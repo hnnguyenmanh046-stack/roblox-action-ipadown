@@ -1,4 +1,4 @@
-name: Mouse Check V2 - Hide Cursor
+name: Mouse Check V4 - Left Click + Hide Cursor
 
 on:
   push:
@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 10
 
     steps:
-      - name: Build Mouse Check V2
+      - name: Build Mouse Check V4
         shell: bash
         run: |
           set -euo pipefail
@@ -26,6 +26,17 @@ jobs:
           #import <UIKit/UIKit.h>
           #import <GameController/GameController.h>
           #import <QuartzCore/QuartzCore.h>
+
+          @interface Press : NSObject
+          @property double moment;
+          @property BOOL raw;
+          @property BOOL right;
+          @property BOOL down;
+          @property BOOL matched;
+          @property(nonatomic,weak) UITouch *finger;
+          @end
+          @implementation Press
+          @end
 
           @interface MouseVC : UIViewController
           <UIPointerInteractionDelegate>
@@ -53,8 +64,12 @@ jobs:
               BOOL positioned;
 
               CGFloat sensitivity;
-              double lastMouse;
-              double lastTouch;
+              NSMutableArray<Press *> *events;
+              NSInteger primary,secondary,unknown,rawLeft,rawRight;
+              NSInteger pressLeft,pressRight;
+              BOOL gl,gr;
+              BOOL pressLeftHeld,pressRightHeld;
+              BOOL rawOff;
           }
           @end
 
@@ -89,8 +104,10 @@ jobs:
           - (void)viewDidLoad {
               [super viewDidLoad];
 
+              events = [NSMutableArray new];
               wantLock = YES;
               wantHide = YES;
+              rawOff = NO;
               sensitivity = 1.0;
 
               self.view.backgroundColor =
@@ -120,7 +137,8 @@ jobs:
                   @"RESET",
                   @"SENS -",
                   @"SENS +",
-                  @"CENTER"
+                  @"CENTER",
+                  @"RAW"
               ];
 
               for (NSInteger i=0;i<6;i++) {
@@ -197,8 +215,7 @@ jobs:
           - (void)pauseApp:(NSNotification *)note {
               leftHeld = NO;
               rightHeld = NO;
-              lastMouse = 0;
-              lastTouch = 0;
+              [events removeAllObjects]; gl=gr=NO;
           }
 
           - (void)viewDidLayoutSubviews {
@@ -215,20 +232,22 @@ jobs:
               );
 
               CGFloat size = MIN(16.0,
-                  MIN((h-135)/25.0,(w-36)/21.0));
+                  MIN((h-135)/29.0,(w-36)/21.0));
 
               status.font =
                   [UIFont monospacedSystemFontOfSize:MAX(10,size)
                   weight:UIFontWeightMedium];
 
+              NSInteger n = 7;
               CGFloat bw = (w-40)/3.0;
+              CGFloat rows = (n+2)/3;
 
-              for (NSInteger i=0;i<6;i++) {
+              for (NSInteger i=0;i<n;i++) {
                   UIView *b = [self.view viewWithTag:100+i];
 
                   b.frame = CGRectMake(
                       x+10+(i%3)*(bw+10),
-                      y+h-112+(i/3)*54,
+                      y+h-12-46-(rows-1-i/3)*54,
                       bw,46
                   );
               }
@@ -256,6 +275,8 @@ jobs:
                       break;
 
                   case 102:
+                      [self pauseApp:nil];
+                      rawLeft=rawRight=primary=secondary=unknown=0;
                       leftCount = 0;
                       rightCount = 0;
                       moveCount = 0;
@@ -265,8 +286,12 @@ jobs:
                       repeated = 0;
                       nearbyEvents = 0;
                       hiddenRequests = 0;
-                      lastMouse = 0;
-                      lastTouch = 0;
+                      pressLeft = 0;
+                      pressRight = 0;
+                      pressLeftHeld = NO;
+                      pressRightHeld = NO;
+
+
                       [pointerInteraction invalidate];
                       break;
 
@@ -284,64 +309,122 @@ jobs:
                           CGRectGetMidY(self.view.bounds)
                       );
                       break;
+
+                  case 106:
+                      rawOff = !rawOff;
+                      if (rawOff) {
+                          [self releaseMouse];
+                      } else {
+                          GCMouse *c = GCMouse.mice.firstObject;
+                          if (c) [self connectMouse:c];
+                      }
+                      break;
               }
           }
 
-          - (void)mouseButton:(BOOL)down
-                       right:(BOOL)isRight {
-
-              BOOL previous = isRight ? rightHeld : leftHeld;
-
-              if (previous == down) {
-                  if (down) repeated++;
-                  return;
+          // Diagnostic only. Match a UIKit begin with at most one raw press.
+          // Prefer the raw channel when both report a press; never merge two
+          // raw presses or two UIKit begins just because they are close together.
+          - (void)record:(BOOL)raw right:(BOOL)right touch:(UITouch *)touch {
+              double now=CACurrentMediaTime();
+              Press *match=nil;
+              for(Press *e in events.reverseObjectEnumerator){
+                  if(now-e.moment>0.065) break;
+                  if(e.raw==raw || e.matched) continue;
+                  if(!match) match=e;
+                  if(e.right==right){match=e; break;}
               }
-
-              if (isRight) {
-                  rightHeld = down;
+              Press *p=[Press new];
+              p.raw=raw; p.right=right; p.moment=now; p.down=YES; p.finger=touch;
+              [events addObject:p];
+              if(match){match.matched=YES;p.matched=YES;nearbyEvents++;}
+              if(raw){
+                  if(right) rightCount++; else leftCount++;
               } else {
-                  leftHeld = down;
+                  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,75*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                      if(![self->events containsObject:p] || p.matched)return;
+                      if(p.right)self->rightCount++;else self->leftCount++;
+                  });
               }
-
-              if (!down) return;
-
-              if (isRight) {
-                  rightCount++;
+          }
+          - (void)mouseButton:(BOOL)down right:(BOOL)isRight {
+              BOOL old=isRight?gr:gl;
+              if(down==old){if(down)repeated++;return;}
+              if(isRight)gr=down;else gl=down;
+              if(down){
+                  if(isRight)rawRight++;else rawLeft++;
+                  [self record:YES right:isRight touch:nil];
               } else {
-                  leftCount++;
+                  for(Press *p in events)if(p.raw && p.right==isRight)p.down=NO;
               }
-
-              double t = CACurrentMediaTime();
-
-              if (lastTouch>0 && t-lastTouch<0.09) {
-                  nearbyEvents++;
-                  lastTouch = 0;
-                  lastMouse = 0;
-              } else {
-                  lastMouse = t;
+          }
+          - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+              for(UITouch *t in touches){
+                  if(t.type!=UITouchTypeIndirectPointer){touchCount++;continue;}
+                  pointerCount++;
+                  BOOL a=(event.buttonMask & UIEventButtonMaskPrimary)!=0;
+                  BOOL b=(event.buttonMask & UIEventButtonMaskSecondary)!=0;
+                  if(a)primary++;
+                  if(b)secondary++;
+                  if(!a&&!b)unknown++;
+                  // Some accessibility pointers send no mask. Tentatively count
+                  // as primary only when no matching raw press arrives.
+                  [self record:NO right:(b&&!a) touch:t];
+              }
+          }
+          - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+              for(Press *p in events)if(p.finger && [touches containsObject:p.finger])p.down=NO;
+          }
+          - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+              [self touchesEnded:touches withEvent:event];
+          }
+          - (void)refreshButtons {
+              double now=CACurrentMediaTime();
+              leftHeld=gl;rightHeld=gr;
+              for(Press *p in [events copy]){
+                  if(!p.raw&&!p.finger)p.down=NO;
+                  if(!p.down && now-p.moment>1.0){[events removeObject:p];continue;}
+                  if(!p.raw && !p.matched && p.down && now-p.moment>=0.075){
+                      if(p.right)rightHeld=YES;else leftHeld=YES;
+                  }
               }
           }
 
-          - (void)touchesBegan:(NSSet<UITouch *> *)touches
-                     withEvent:(UIEvent *)event {
-
-              for (UITouch *touch in touches) {
-                  if (touch.type == UITouchTypeIndirectPointer) {
-                      pointerCount++;
-                  } else {
-                      touchCount++;
-                  }
-
-                  double t = CACurrentMediaTime();
-
-                  if (lastMouse>0 && t-lastMouse<0.09) {
-                      nearbyEvents++;
-                      lastMouse = 0;
-                      lastTouch = 0;
-                  } else {
-                      lastTouch = t;
-                  }
+          - (void)pressesBegan:(NSSet<UIPress *> *)presses
+                     withEvent:(UIPressesEvent *)event {
+              for (UIPress *p in presses) {
+                  if (p.type == UIPressTypeSelect) { pressLeft++; pressLeftHeld = YES; }
+                  else if (p.type == UIPressTypeMenu) { pressRight++; pressRightHeld = YES; }
               }
+              [super pressesBegan:presses withEvent:event];
+          }
+
+          - (void)pressesEnded:(NSSet<UIPress *> *)presses
+                     withEvent:(UIPressesEvent *)event {
+              for (UIPress *p in presses) {
+                  if (p.type == UIPressTypeSelect) pressLeftHeld = NO;
+                  else if (p.type == UIPressTypeMenu) pressRightHeld = NO;
+              }
+              [super pressesEnded:presses withEvent:event];
+          }
+
+          - (void)pressesCancelled:(NSSet<UIPress *> *)presses
+                       withEvent:(UIPressesEvent *)event {
+              [self pressesEnded:presses withEvent:event];
+          }
+
+          - (void)releaseMouse {
+              if (mouse) {
+                  GCMouseInput *old = mouse.mouseInput;
+                  old.mouseMovedHandler = nil;
+                  old.leftButton.pressedChangedHandler = nil;
+                  old.rightButton.pressedChangedHandler = nil;
+                  old.scroll.valueChangedHandler = nil;
+              }
+              mouse = nil;
+              leftHeld = NO;
+              rightHeld = NO;
+              [events removeAllObjects]; gl=gr=NO;
           }
 
           - (void)connectMouse:(GCMouse *)device {
@@ -353,12 +436,12 @@ jobs:
               old.rightButton.pressedChangedHandler = nil;
               old.scroll.valueChangedHandler = nil;
 
+              [self pauseApp:nil];
               mouse = device;
 
               leftHeld = NO;
               rightHeld = NO;
-              lastMouse = 0;
-              lastTouch = 0;
+              [events removeAllObjects]; gl=gr=NO;
 
               if (!mouse) return;
 
@@ -418,18 +501,20 @@ jobs:
 
           - (void)update:(NSTimer *)timer {
 
-              GCMouse *current = GCMouse.mice.firstObject;
-
-              if (current!=mouse) {
-                  [self connectMouse:current];
+              if (rawOff) {
+                  if (mouse) [self releaseMouse];
+              } else {
+                  GCMouse *current = GCMouse.mice.firstObject;
+                  if (current!=mouse) [self connectMouse:current];
               }
 
               BOOL actualLock =
                   self.view.window.windowScene.pointerLockState.locked;
 
-              if (rightHeld) {
+              [self refreshButtons];
+              if (rightHeld || pressRightHeld) {
                   cursor.textColor = UIColor.systemOrangeColor;
-              } else if (leftHeld) {
+              } else if (leftHeld || pressLeftHeld) {
                   cursor.textColor = UIColor.systemPinkColor;
               } else {
                   cursor.textColor = UIColor.systemMintColor;
@@ -449,8 +534,14 @@ jobs:
                   wantHide ? @"HIDE ON" : @"HIDE OFF"
                   forState:UIControlStateNormal];
 
+              UIButton *rawButton =
+                  (UIButton *)[self.view viewWithTag:106];
+              [rawButton setTitle:
+                  rawOff ? @"RAW OFF" : @"RAW ON"
+                  forState:UIControlStateNormal];
+
               status.text = [NSString stringWithFormat:
-                  @"MOUSE CHECK V2\n"
+                  @"MOUSE CHECK V4\n"
                   @"iPhone / iOS %@\n\n"
                   @"GCMouse     : %@\n"
                   @"Connections : %ld\n\n"
@@ -460,8 +551,11 @@ jobs:
                   @"Scroll      : %ld\n\n"
                   @"Touch       : %ld\n"
                   @"UIKit Mouse : %ld\n"
+                  @"Raw L/R     : %ld / %ld\n"
+                  @"UI L/R/?    : %ld / %ld / %ld\n"
+                  @"UI Press L/R: %ld / %ld\n"
                   @"Repeat      : %ld\n"
-                  @"Near 90ms   : %ld\n\n"
+                  @"Pairs 65ms   : %ld\n\n"
                   @"Lock Request: %@\n"
                   @"Actual Lock : %@\n"
                   @"Hide Request: %@\n"
@@ -478,6 +572,9 @@ jobs:
                   (long)scrollCount,
                   (long)touchCount,
                   (long)pointerCount,
+                  (long)rawLeft,(long)rawRight,
+                  (long)primary,(long)secondary,(long)unknown,
+                  (long)pressLeft,(long)pressRight,
                   (long)repeated,
                   (long)nearbyEvents,
                   wantLock ? @"ON" : @"OFF",
@@ -547,11 +644,11 @@ jobs:
 
           info = {
               "CFBundleName": "MouseCheck",
-              "CFBundleDisplayName": "Mouse Check V2",
+              "CFBundleDisplayName": "Mouse Check V4",
               "CFBundleIdentifier": "vn.mouse.checkios",
               "CFBundleExecutable": "MouseCheck",
-              "CFBundleVersion": "2",
-              "CFBundleShortVersionString": "2.0",
+              "CFBundleVersion": "4",
+              "CFBundleShortVersionString": "4.0",
               "CFBundlePackageType": "APPL",
               "CFBundleInfoDictionaryVersion": "6.0",
               "CFBundleSupportedPlatforms": ["iPhoneOS"],
@@ -582,7 +679,7 @@ jobs:
 
           plutil -lint "$APP/Info.plist"
 
-          echo "Building Mouse Check V2..."
+          echo "Building Mouse Check V4..."
 
           xcrun --sdk iphoneos clang \
             -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
@@ -601,14 +698,14 @@ jobs:
           codesign --force -s - "$APP"
           codesign --verify "$APP"
 
-          zip -qr MouseCheck-V2.ipa Payload
-          unzip -t MouseCheck-V2.ipa
+          zip -qr MouseCheck-V4.ipa Payload
+          unzip -t MouseCheck-V4.ipa
 
-          echo "Mouse Check V2 build completed"
+          echo "Mouse Check V4 build completed"
 
-      - name: Upload Mouse Check V2 IPA
+      - name: Upload Mouse Check V4 IPA
         uses: actions/upload-artifact@v4
         with:
-          name: MouseCheck-V2-iPhone
-          path: MouseCheck-V2.ipa
+          name: MouseCheck-V4-iPhone
+          path: MouseCheck-V4.ipa
           if-no-files-found: error
